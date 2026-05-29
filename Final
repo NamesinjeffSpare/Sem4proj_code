@@ -1,0 +1,444 @@
+#include "Adafruit_HX711.h"
+#include <avr/interrupt.h>
+#include <math.h>
+
+// Pin setup
+#define PWM_PIN 5
+#define IN1_PIN 6
+#define IN2_PIN 7
+
+#define HALL_A 4
+#define HALL_B 8
+
+#define HX711_DATA 3
+#define HX711_CLOCK 2
+
+// Encoder setup
+#define PULSES_PER_360 1400.0f
+#define ENCODER_SIGN 1
+#define MAX_ABS_ENCODER_PULSES 11500L
+
+// Load cell calibration
+#define LOADCELL_ZERO_RAW -25754.0f
+#define LOADCELL_RAW_PER_NEWTON 47019.52f
+
+// Pulley angle used for tension calculation
+#define PULLEY_ANGLE_DEG 52.5f
+
+// Target tension
+#define TARGET_TENSION_N 2.38f
+#define TENSION_MARGIN_N 0.27f
+
+// PID values
+float pullKp = 50.0f;
+float pullKi = 0.0f;
+float pullKd = 6.0f;
+
+#define TENSION_MOTOR_SIGN 1
+
+// Retract speed boost
+#define RETRACT_SPEED_MULTIPLIER 1.30f
+#define RETRACT_IS_REVERSE 1
+
+// PWM limits
+#define MAX_PWM_FAST 205
+#define MAX_PWM_MEDIUM 96
+#define MAX_PWM_SLOW 43
+#define MAX_PWM_CREEP 19
+
+// Tension error zones
+#define MEDIUM_TENSION_ERROR_N 1.00f
+#define SLOW_TENSION_ERROR_N 0.55f
+#define CREEP_TENSION_ERROR_N 0.30f
+
+// Minimum PWM that can move the motor
+#define MIN_ACTIVE_PWM 10
+
+#define CONTROL_INTERVAL_MS 10
+#define SENSOR_TIMEOUT_MS 75
+
+Adafruit_HX711 hx711(HX711_DATA, HX711_CLOCK);
+
+// Encoder values
+volatile long pulseCountRaw = 0;
+volatile byte previousHallA = 0;
+
+// Load cell values
+long rawLoadReading = 0;
+float smoothedLoadReading = 0.0f;
+
+bool loadCellStarted = false;
+bool loadCellReady = false;
+
+unsigned long lastLoadCellReadTime = 0;
+unsigned long lastValidLoadCellTime = 0;
+
+// Calculated force/tension values
+float pulleyForceN = 0.0f;
+float cableTensionN = 0.0f;
+float tensionErrorN = 0.0f;
+
+// PID memory
+float errorSum = 0.0f;
+float previousError = 0.0f;
+
+int motorPwmNow = 0;
+
+bool tensionIsGood = false;
+bool emergencyStop = false;
+
+unsigned long lastControlTime = 0;
+unsigned long lastDebugPrintTime = 0;
+
+void setup()
+{
+  Serial.begin(9600);
+  delay(1000);
+
+  pinMode(PWM_PIN, OUTPUT);
+  pinMode(IN1_PIN, OUTPUT);
+  pinMode(IN2_PIN, OUTPUT);
+
+  pinMode(HALL_A, INPUT_PULLUP);
+  pinMode(HALL_B, INPUT_PULLUP);
+
+  pinMode(HX711_DATA, INPUT);
+  pinMode(HX711_CLOCK, OUTPUT);
+
+  hx711.begin();
+
+  previousHallA = digitalRead(HALL_A);
+
+  setupEncoderInterrupt();
+
+  stopMotor();
+
+  lastControlTime = millis();
+  lastValidLoadCellTime = millis();
+
+  // Serial.println("Tension control started");
+}
+
+void loop()
+{
+  readLoadCell();
+  calculateTension();
+  controlTension();
+
+  // Debug printing is disabled for normal running.
+  // Uncomment this if you want serial monitor output.
+  // printStatus();
+}
+
+void setupEncoderInterrupt()
+{
+  // Hall A is on D4 / PD4 / PCINT20
+  PCICR |= (1 << PCIE2);
+  PCMSK2 |= (1 << PCINT20);
+}
+
+ISR(PCINT2_vect)
+{
+  byte hallA = (PIND & (1 << PD4)) ? 1 : 0;
+  byte hallB = (PINB & (1 << PB0)) ? 1 : 0;
+
+  if (hallA != previousHallA)
+  {
+    if (hallA == hallB)
+    {
+      pulseCountRaw++;
+    }
+    else
+    {
+      pulseCountRaw--;
+    }
+
+    previousHallA = hallA;
+  }
+}
+
+long getPulseCount()
+{
+  noInterrupts();
+  long countCopy = pulseCountRaw;
+  interrupts();
+
+  return countCopy * ENCODER_SIGN;
+}
+
+float getWinchDegrees()
+{
+  return (getPulseCount() * 360.0f) / PULSES_PER_360;
+}
+
+void readLoadCell()
+{
+  // HX711 is read at a fixed interval.
+  if (millis() - lastLoadCellReadTime < CONTROL_INTERVAL_MS)
+  {
+    return;
+  }
+
+  lastLoadCellReadTime = millis();
+
+  if (digitalRead(HX711_DATA) == LOW)
+  {
+    rawLoadReading = hx711.readChannelBlocking(CHAN_A_GAIN_128);
+    loadCellReady = true;
+    lastValidLoadCellTime = millis();
+
+    if (!loadCellStarted)
+    {
+      smoothedLoadReading = rawLoadReading;
+      loadCellStarted = true;
+    }
+    else
+    {
+      // Higher alpha reacts faster, lower alpha is smoother.
+      const float alpha = 0.75f;
+      smoothedLoadReading = (alpha * rawLoadReading) + ((1.0f - alpha) * smoothedLoadReading);
+    }
+  }
+  else
+  {
+    loadCellReady = false;
+  }
+}
+
+void calculateTension()
+{
+  if (!loadCellStarted)
+  {
+    pulleyForceN = 0.0f;
+    cableTensionN = 0.0f;
+    tensionErrorN = TARGET_TENSION_N;
+    return;
+  }
+
+  // Convert raw HX711 reading to force in newtons.
+  pulleyForceN = (smoothedLoadReading - LOADCELL_ZERO_RAW) / LOADCELL_RAW_PER_NEWTON;
+
+  // Convert pulley force to cable tension.
+  float angleRad = PULLEY_ANGLE_DEG * PI / 180.0f;
+  cableTensionN = pulleyForceN / (2.0f * sin(angleRad));
+
+  // Positive error means the cable needs more tension.
+  tensionErrorN = TARGET_TENSION_N - cableTensionN;
+}
+
+void controlTension()
+{
+  unsigned long now = millis();
+
+  if (now - lastControlTime < CONTROL_INTERVAL_MS)
+  {
+    return;
+  }
+
+  float dt = (now - lastControlTime) / 1000.0f;
+  lastControlTime = now;
+
+  if (dt <= 0.0f)
+  {
+    return;
+  }
+
+  long currentPulses = getPulseCount();
+
+  // Stop if the winch has moved too far.
+  if (abs(currentPulses) >= MAX_ABS_ENCODER_PULSES)
+  {
+    emergencyStop = true;
+    stopMotor();
+    return;
+  }
+
+  // Stop if the load cell stops giving data.
+  if (millis() - lastValidLoadCellTime > SENSOR_TIMEOUT_MS)
+  {
+    stopMotor();
+    motorPwmNow = 0;
+    return;
+  }
+
+  if (!loadCellStarted)
+  {
+    stopMotor();
+    return;
+  }
+
+  // If tension is inside the allowed range, do nothing.
+  if (abs(tensionErrorN) <= TENSION_MARGIN_N)
+  {
+    tensionIsGood = true;
+    errorSum = 0.0f;
+    previousError = tensionErrorN;
+    stopMotor();
+    return;
+  }
+
+  tensionIsGood = false;
+
+  // PID calculation
+  errorSum += tensionErrorN * dt;
+
+  // Limit integral buildup
+  if (errorSum > 2.0f) errorSum = 2.0f;
+  if (errorSum < -2.0f) errorSum = -2.0f;
+
+  float errorRate = (tensionErrorN - previousError) / dt;
+  previousError = tensionErrorN;
+
+  float motorCommand = (pullKp * tensionErrorN) + (pullKi * errorSum) + (pullKd * errorRate);
+  motorCommand *= TENSION_MOTOR_SIGN;
+
+  int requestedPwm = abs(motorCommand);
+  float absTensionError = abs(tensionErrorN);
+
+  int pwmLimit;
+
+  if (absTensionError > MEDIUM_TENSION_ERROR_N)
+  {
+    pwmLimit = MAX_PWM_FAST;
+  }
+  else if (absTensionError > SLOW_TENSION_ERROR_N)
+  {
+    pwmLimit = MAX_PWM_MEDIUM;
+  }
+  else if (absTensionError > CREEP_TENSION_ERROR_N)
+  {
+    pwmLimit = MAX_PWM_SLOW;
+  }
+  else
+  {
+    pwmLimit = MAX_PWM_CREEP;
+  }
+
+  if (requestedPwm > pwmLimit)
+  {
+    requestedPwm = pwmLimit;
+  }
+
+  if (requestedPwm > 0 && requestedPwm < MIN_ACTIVE_PWM)
+  {
+    requestedPwm = MIN_ACTIVE_PWM;
+  }
+
+  if (emergencyStop)
+  {
+    stopMotor();
+  }
+  else if (motorCommand > 0)
+  {
+#if RETRACT_IS_REVERSE == 0
+    int boostedPwm = boostRetractSpeed(requestedPwm);
+    motorPwmNow = boostedPwm;
+    driveForward(boostedPwm);
+#else
+    motorPwmNow = requestedPwm;
+    driveForward(requestedPwm);
+#endif
+  }
+  else
+  {
+#if RETRACT_IS_REVERSE == 1
+    int boostedPwm = boostRetractSpeed(requestedPwm);
+    motorPwmNow = boostedPwm;
+    driveReverse(boostedPwm);
+#else
+    motorPwmNow = requestedPwm;
+    driveReverse(requestedPwm);
+#endif
+  }
+}
+
+int boostRetractSpeed(int pwm)
+{
+  int boosted = (int)(pwm * RETRACT_SPEED_MULTIPLIER);
+
+  if (boosted > 255)
+  {
+    boosted = 255;
+  }
+
+  return boosted;
+}
+
+void driveForward(int pwm)
+{
+  digitalWrite(IN1_PIN, HIGH);
+  digitalWrite(IN2_PIN, LOW);
+  analogWrite(PWM_PIN, pwm);
+}
+
+void driveReverse(int pwm)
+{
+  digitalWrite(IN1_PIN, LOW);
+  digitalWrite(IN2_PIN, HIGH);
+  analogWrite(PWM_PIN, pwm);
+}
+
+void stopMotor()
+{
+  analogWrite(PWM_PIN, 0);
+
+  // Brake mode
+  digitalWrite(IN1_PIN, HIGH);
+  digitalWrite(IN2_PIN, HIGH);
+
+  motorPwmNow = 0;
+}
+
+/*
+void printStatus()
+{
+  if (millis() - lastDebugPrintTime < 50)
+  {
+    return;
+  }
+
+  lastDebugPrintTime = millis();
+
+  Serial.print("Target: ");
+  Serial.print(TARGET_TENSION_N, 3);
+
+  Serial.print(" N  Tension: ");
+  Serial.print(cableTensionN, 3);
+
+  Serial.print(" N  Error: ");
+  Serial.print(tensionErrorN, 3);
+
+  Serial.print(" N  Force: ");
+  Serial.print(pulleyForceN, 3);
+
+  Serial.print(" N  Raw: ");
+  Serial.print(rawLoadReading);
+
+  Serial.print("  Filtered: ");
+  Serial.print(smoothedLoadReading, 1);
+
+  Serial.print("  PWM: ");
+  Serial.print(motorPwmNow);
+
+  Serial.print("  In range: ");
+  Serial.print(tensionIsGood ? "yes" : "no");
+
+  Serial.print("  Safety: ");
+  Serial.print(emergencyStop ? "killed" : "ok");
+
+  Serial.print("  Count: ");
+  Serial.print(getPulseCount());
+
+  Serial.print("  Deg: ");
+  Serial.print(getWinchDegrees(), 1);
+
+  Serial.print("  A: ");
+  Serial.print(digitalRead(HALL_A));
+
+  Serial.print("  B: ");
+  Serial.print(digitalRead(HALL_B));
+
+  Serial.print("  HX711: ");
+  Serial.println(loadCellReady ? "ready" : "not ready");
+}
+*/
